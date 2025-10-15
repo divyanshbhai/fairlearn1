@@ -199,7 +199,7 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
     tol : float | None, default=None
         The tolerance for the constraint metric. The range of the constraint metric's values across
         all the sensitive groups is at most `tol`. If `None`, the constraint is not relaxed.
-        Relaxation is not supported for `equalized_odds`.
+        For `equalized_odds`, this applies to both TPR and FPR differences between groups.
 
 
     Notes
@@ -293,8 +293,6 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
         elif self.constraints == "equalized_odds":
             if self.objective not in OBJECTIVES_FOR_EQUALIZED_ODDS:
                 raise ValueError(NOT_SUPPORTED_OBJECTIVES_FOR_EQUALIZED_ODDS_ERROR_MESSAGE)
-            if self.tol is not None:
-                raise ValueError("Relaxed constraints are not supported for equalized odds.")
         else:
             raise ValueError(NOT_SUPPORTED_CONSTRAINTS_ERROR_MESSAGE)
 
@@ -333,7 +331,10 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
         if self.constraints == "equalized_odds":
             self.x_metric_ = "false_positive_rate"
             self.y_metric_ = "true_positive_rate"
-            threshold_optimization_method = self._threshold_optimization_for_equalized_odds
+            if self.tol is not None:
+                threshold_optimization_method = self._threshold_optimization_for_relaxed_equalized_odds
+            else:
+                threshold_optimization_method = self._threshold_optimization_for_equalized_odds
         else:
             self.x_metric_ = SIMPLE_CONSTRAINTS[self.constraints]
             self.y_metric_ = self.objective
@@ -649,6 +650,113 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
             self._y_best,
         )
         logger.debug(OUTPUT_SEPARATOR)
+
+        return InterpolatedThresholder(
+            self.estimator_,
+            interpolation_dict,
+            prefit=True,
+            predict_method=self._predict_method,
+        ).fit(None, None)
+
+    def _threshold_optimization_for_relaxed_equalized_odds(self, sensitive_features, labels, scores):
+        """Calculate relaxed equalized odds optimization.
+
+        This method finds the optimal solution that maximizes the objective while ensuring
+        the maximum difference in TPR and FPR between groups is at most `tol`.
+        """
+        data_grouped_by_sensitive_feature = _reformat_and_group_data(
+            sensitive_features, labels, scores
+        )
+
+        n = len(labels)
+        if isinstance(labels, pd.DataFrame):
+            n_positive = labels.sum().loc[0]
+        else:
+            n_positive = sum(labels)
+        n_negative = n - n_positive
+        
+        self._tradeoff_curve = {}
+        self._x_grid = np.linspace(0, 1, self.grid_size + 1)
+        
+        # Build ROC curves for each group
+        for sensitive_feature_value, group in data_grouped_by_sensitive_feature:
+            roc_convex_hull = _tradeoff_curve(group, sensitive_feature_value, flip=self.flip)
+            self._tradeoff_curve[sensitive_feature_value] = _interpolate_curve(
+                roc_convex_hull, "x", "y", "operation", self._x_grid
+            )
+
+        # Find optimal solution with relaxed constraints using grid search
+        best_objective = float('-inf')
+        best_indices = None
+        groups = list(self._tradeoff_curve.keys())
+        
+        # Search over grid points to find feasible solution
+        for i in range(len(self._x_grid)):
+            # For each FPR level, find the range of achievable TPRs across groups
+            tpr_values = []
+            for group in groups:
+                tpr_values.append(self._tradeoff_curve[group].iloc[i].y)
+            
+            tpr_range = max(tpr_values) - min(tpr_values)
+            fpr_range = 0  # All groups use same FPR by construction
+            
+            # Check if this point satisfies the tolerance constraint
+            if max(tpr_range, fpr_range) <= self.tol:
+                # Calculate objective for this point
+                avg_tpr = np.mean(tpr_values)
+                counts = _extend_confusion_matrix(
+                    false_positives=(n_negative * self._x_grid[i]),
+                    true_negatives=(n_negative * (1.0 - self._x_grid[i])),
+                    true_positives=(n_positive * avg_tpr),
+                    false_negatives=(n_positive * (1.0 - avg_tpr)),
+                )
+                objective_value = METRIC_DICT[self.objective](counts)
+                
+                if objective_value > best_objective:
+                    best_objective = objective_value
+                    best_indices = [i] * len(groups)
+        
+        if best_indices is None:
+            # Fallback to strict equalized odds
+            y_values = pd.DataFrame()
+            for group in groups:
+                y_values[group] = self._tradeoff_curve[group]["y"]
+            
+            y_min = np.amin(y_values, axis=1)
+            counts = _extend_confusion_matrix(
+                false_positives=(n_negative * self._x_grid),
+                true_negatives=(n_negative * (1.0 - self._x_grid)),
+                true_positives=(n_positive * y_min),
+                false_negatives=(n_positive * (1.0 - y_min)),
+            )
+            objective_values = np.around(METRIC_DICT[self.objective](counts), 15)
+            i_best = objective_values.idxmax()
+            best_indices = [i_best] * len(groups)
+            best_objective = objective_values[i_best]
+        
+        self._y_best = best_objective
+        self._x_best_per_group = {group: self._x_grid[idx] for group, idx in zip(groups, best_indices)}
+        
+        # Create interpolation dictionary
+        interpolation_dict = {}
+        for sensitive_feature_value, idx_best in zip(groups, best_indices):
+            roc_result = self._tradeoff_curve[sensitive_feature_value].iloc[idx_best]
+            
+            if roc_result.y == roc_result.x:
+                p_ignore = 0
+            else:
+                difference_from_best = roc_result.y - self._x_grid[idx_best]
+                vertical_distance = roc_result.y - roc_result.x
+                p_ignore = difference_from_best / vertical_distance if vertical_distance != 0 else 0
+
+            interpolation_dict[sensitive_feature_value] = Bunch(
+                p_ignore=p_ignore,
+                prediction_constant=self._x_grid[idx_best],
+                p0=roc_result.p0,
+                operation0=roc_result.operation0,
+                p1=roc_result.p1,
+                operation1=roc_result.operation1,
+            )
 
         return InterpolatedThresholder(
             self.estimator_,
