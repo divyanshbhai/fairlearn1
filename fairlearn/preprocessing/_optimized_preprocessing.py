@@ -42,6 +42,12 @@ class OptimizedPreprocessing(TransformerMixin, BaseEstimator):
         self.epsilon = epsilon
         self.max_iter = max_iter
         self.random_state = random_state
+        
+        # Parameter validation
+        if epsilon < 0:
+            raise ValueError("epsilon must be non-negative")
+        if max_iter <= 0:
+            raise ValueError("max_iter must be positive")
     
     def fit(self, X, y, *, sensitive_features):
         """
@@ -64,6 +70,12 @@ class OptimizedPreprocessing(TransformerMixin, BaseEstimator):
         X = validate_data(self, X)
         y = np.asarray(y)
         sensitive_features = np.asarray(sensitive_features)
+        
+        # Input validation
+        if len(y) != X.shape[0]:
+            raise ValueError("X and y must have the same number of samples")
+        if len(sensitive_features) != X.shape[0]:
+            raise ValueError("X and sensitive_features must have the same number of samples")
         
         # Store fitted parameters
         self._n_features_in_ = X.shape[1]
