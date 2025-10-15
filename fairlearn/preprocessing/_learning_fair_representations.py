@@ -161,6 +161,69 @@ class LearningFairRepresentations(TransformerMixin, BaseEstimator):
         
         # Return softmax probabilities as representation
         return self._softmax(-distances)
+    
+    def predict(self, X):
+        """
+        Predict class labels using the learned fair representation.
+        
+        This method is only available when the algorithm was fitted with
+        target labels (y parameter).
+        
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Data to predict.
+            
+        Returns
+        -------
+        y_pred : ndarray of shape (n_samples,)
+            Predicted class labels.
+        """
+        check_is_fitted(self, ['prototypes_', 'scaler_', 'w_'])
+        
+        if self.w_ is None:
+            raise ValueError("predict() is only available when the algorithm was fitted with target labels")
+        
+        # Transform to fair representation
+        X_transformed = self.transform(X)
+        
+        # Predict using learned weights
+        predictions = np.dot(X_transformed, self.w_)
+        
+        # Apply sigmoid and threshold at 0.5
+        probabilities = 1 / (1 + np.exp(-predictions))
+        return (probabilities > 0.5).astype(int)
+    
+    def predict_proba(self, X):
+        """
+        Predict class probabilities using the learned fair representation.
+        
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Data to predict.
+            
+        Returns
+        -------
+        y_proba : ndarray of shape (n_samples, 2)
+            Predicted class probabilities.
+        """
+        check_is_fitted(self, ['prototypes_', 'scaler_', 'w_'])
+        
+        if self.w_ is None:
+            raise ValueError("predict_proba() is only available when the algorithm was fitted with target labels")
+        
+        # Transform to fair representation
+        X_transformed = self.transform(X)
+        
+        # Predict using learned weights
+        predictions = np.dot(X_transformed, self.w_)
+        
+        # Apply sigmoid
+        prob_positive = 1 / (1 + np.exp(-predictions))
+        prob_negative = 1 - prob_positive
+        
+        return np.column_stack([prob_negative, prob_positive])
 
     def _compute_distances(self, X):
         """Compute distances from data points to prototypes."""
