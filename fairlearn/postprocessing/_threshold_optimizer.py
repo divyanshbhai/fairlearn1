@@ -685,28 +685,42 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
                 roc_convex_hull, "x", "y", "operation", self._x_grid
             )
 
-        # Find optimal solution with relaxed constraints using grid search
+        # Find optimal solution with relaxed constraints using comprehensive search
         best_objective = float('-inf')
         best_indices = None
         groups = list(self._tradeoff_curve.keys())
+        n_groups = len(groups)
         
-        # Search over grid points to find feasible solution
-        for i in range(len(self._x_grid)):
-            # For each FPR level, find the range of achievable TPRs across groups
+        # Search over combinations of grid points for each group
+        grid_size = min(50, len(self._x_grid))  # Limit search space for efficiency
+        step = max(1, len(self._x_grid) // grid_size)
+        search_indices = list(range(0, len(self._x_grid), step))
+        
+        for indices in np.ndindex(*[len(search_indices)] * n_groups):
+            actual_indices = [search_indices[i] for i in indices]
+            
+            # Get TPR and FPR values for each group at these indices
             tpr_values = []
-            for group in groups:
-                tpr_values.append(self._tradeoff_curve[group].iloc[i].y)
+            fpr_values = []
             
+            for group_idx, grid_idx in enumerate(actual_indices):
+                group = groups[group_idx]
+                curve_point = self._tradeoff_curve[group].iloc[grid_idx]
+                tpr_values.append(curve_point.y)
+                fpr_values.append(self._x_grid[grid_idx])
+            
+            # Check if tolerance constraint is satisfied for both TPR and FPR
             tpr_range = max(tpr_values) - min(tpr_values)
-            fpr_range = 0  # All groups use same FPR by construction
+            fpr_range = max(fpr_values) - min(fpr_values)
             
-            # Check if this point satisfies the tolerance constraint
             if max(tpr_range, fpr_range) <= self.tol:
-                # Calculate objective for this point
+                # Calculate weighted objective for this combination
                 avg_tpr = np.mean(tpr_values)
+                avg_fpr = np.mean(fpr_values)
+                
                 counts = _extend_confusion_matrix(
-                    false_positives=(n_negative * self._x_grid[i]),
-                    true_negatives=(n_negative * (1.0 - self._x_grid[i])),
+                    false_positives=(n_negative * avg_fpr),
+                    true_negatives=(n_negative * (1.0 - avg_fpr)),
                     true_positives=(n_positive * avg_tpr),
                     false_negatives=(n_positive * (1.0 - avg_tpr)),
                 )
@@ -714,7 +728,7 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
                 
                 if objective_value > best_objective:
                     best_objective = objective_value
-                    best_indices = [i] * len(groups)
+                    best_indices = actual_indices
         
         if best_indices is None:
             # Fallback to strict equalized odds
@@ -736,6 +750,18 @@ class ThresholdOptimizer(MetaEstimatorMixin, BaseEstimator):
         
         self._y_best = best_objective
         self._x_best_per_group = {group: self._x_grid[idx] for group, idx in zip(groups, best_indices)}
+        
+        # Calculate and store constraint violations for debugging
+        if best_indices is not None:
+            tpr_values = [self._tradeoff_curve[group].iloc[idx].y for group, idx in zip(groups, best_indices)]
+            fpr_values = [self._x_grid[idx] for idx in best_indices]
+            self._tpr_range = max(tpr_values) - min(tpr_values)
+            self._fpr_range = max(fpr_values) - min(fpr_values)
+            self._between_groups = max(self._tpr_range, self._fpr_range)
+        else:
+            self._tpr_range = 0
+            self._fpr_range = 0
+            self._between_groups = 0
         
         # Create interpolation dictionary
         interpolation_dict = {}
