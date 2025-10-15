@@ -269,8 +269,8 @@ class _AdversarialFairness(BaseEstimator):
         """
         Initialize model from parameters and data.
 
-        Validates backend and arguments, then initializes BackendEngine.
-        Infers appropriate losses and functions if not explicitly defined.
+        Validates backend and arguments, then processes data reactively.
+        Neural networks are created after seeing the actual data shapes.
         Called from `fit` method, not `__init__`, following sklearn API.
 
         Parameters:
@@ -279,7 +279,18 @@ class _AdversarialFairness(BaseEstimator):
         A : array-like, sensitive features
         """
         self._validate_backend()
-
+        self._validate_parameters()
+        
+        # Process data reactively - infer types from actual data
+        self._setup_data_processing(X, y, A)
+        
+        # Now create neural networks with known data shapes
+        self._setup_backend_engine(X, y, A)
+        
+        self._is_setup = True
+        
+    def _validate_parameters(self):
+        """Validate all parameters before processing data."""
         # Verify the constraints and set up the corresponding network structure.
         if self.constraints == "demographic_parity":
             self.pass_y_ = False
@@ -348,9 +359,6 @@ class _AdversarialFairness(BaseEstimator):
             else:
                 self.callbacks_ = [self.callbacks]
 
-        self.predictor_loss_ = self.predictor_function_ = type_of_target(y)
-        self.adversary_loss_ = type_of_target(A)
-
         for kw, kwname in (
             (self.y_transform, "y_transform"),
             (self.sf_transform, "sf_transform"),
@@ -371,12 +379,6 @@ class _AdversarialFairness(BaseEstimator):
                     )
                 )
 
-        # Initialize transformers based on inferred types
-        self._y_transform = self._create_transformer(y, self.y_transform)
-        self._sf_transform = self._create_transformer(A, self.sf_transform)
-        self._y_transform.fit(y)
-        self._sf_transform.fit(A)
-
         if self.cuda and not isinstance(self.cuda, str):
             raise ValueError(
                 _KWARG_ERROR_MESSAGE.format(
@@ -386,18 +388,29 @@ class _AdversarialFairness(BaseEstimator):
             )
 
         self.random_state_ = check_random_state(self.random_state)
-
+        
+    def _setup_data_processing(self, X, y, A):
+        """Setup data processing reactively based on actual data."""
+        # Infer types from actual data
+        self.predictor_loss_ = self.predictor_function_ = type_of_target(y)
+        self.adversary_loss_ = type_of_target(A)
+        
+        # Initialize transformers based on inferred types
+        self._y_transform = self._create_transformer(y, self.y_transform)
+        self._sf_transform = self._create_transformer(A, self.sf_transform)
+        self._y_transform.fit(y)
+        self._sf_transform.fit(A)
+        
         self._set_predictor_function()
-
-        # Initialize backend
-        # here, losses and optimizers are also set up.
-        self.backendEngine_ = self.backend_(self, X, y, A)
-
-        # Sklearn-parameters
+        
+        # Store feature dimensions for backend engine
         self.n_features_in_ = X.shape[1]
-        self.n_features_out_ = self._y_transform.n_features_in_
-
-        self._is_setup = True
+        self.n_features_out_ = self._y_transform.n_features_out_
+        
+    def _setup_backend_engine(self, X, y, A):
+        """Initialize backend engine after data processing is complete."""
+        # Initialize backend with processed data shapes
+        self.backendEngine_ = self.backend_(self, X, y, A)
 
     def fit(self, X, y, *, sensitive_features=None):
         """
