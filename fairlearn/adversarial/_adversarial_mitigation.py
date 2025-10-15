@@ -22,8 +22,11 @@ from sklearn.utils.validation import (
     check_is_fitted,
     check_random_state,
 )
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.utils import check_array
 
 from fairlearn.utils._fixes import validate_data
+import fairlearn.utils._compatibility as compat
 
 from ._backend_engine import BackendEngine
 from ._constants import (
@@ -33,7 +36,6 @@ from ._constants import (
     _PREDICTION_FUNCTION_AMBIGUOUS,
     _PROGRESS_UPDATE,
 )
-from ._preprocessor import FloatTransformer
 from ._pytorch_engine import PytorchEngine
 from ._tensorflow_engine import TensorflowEngine
 
@@ -369,8 +371,9 @@ class _AdversarialFairness(BaseEstimator):
                     )
                 )
 
-        self._y_transform = FloatTransformer(transformer=self.y_transform)
-        self._sf_transform = FloatTransformer(transformer=self.sf_transform)
+        # Initialize transformers based on inferred types
+        self._y_transform = self._create_transformer(y, self.y_transform)
+        self._sf_transform = self._create_transformer(A, self.sf_transform)
         self._y_transform.fit(y)
         self._sf_transform.fit(A)
 
@@ -841,6 +844,34 @@ class _AdversarialFairness(BaseEstimator):
         else:
             raise ValueError(_PREDICTION_FUNCTION_AMBIGUOUS)
 
+    def _create_transformer(self, data, transformer_param):
+        """Create appropriate transformer based on data type and parameter."""
+        if transformer_param is None:
+            return _PassThroughTransformer()
+        elif isinstance(transformer_param, str):
+            if transformer_param == "auto":
+                data_type = type_of_target(data)
+                if data_type in ["binary", "multiclass"]:
+                    return _FloatTransformer(OneHotEncoder(
+                        drop="if_binary",
+                        handle_unknown="error",
+                        **compat._SPARSE_OUTPUT_FALSE,
+                    ))
+                else:
+                    return _FloatTransformer(None)
+            elif transformer_param == "one_hot_encoder":
+                return _FloatTransformer(OneHotEncoder(
+                    drop="if_binary",
+                    handle_unknown="error",
+                    **compat._SPARSE_OUTPUT_FALSE,
+                ))
+            else:
+                raise ValueError(f"Unknown transformer string: {transformer_param}")
+        elif hasattr(transformer_param, 'fit') and hasattr(transformer_param, 'transform'):
+            return _FloatTransformer(transformer_param)
+        else:
+            raise ValueError("Invalid transformer parameter")
+
     def __sklearn_is_fitted__(self):
         """Speed up check_is_fitted."""
         return hasattr(self, "_is_setup")
@@ -1051,6 +1082,74 @@ class AdversarialFairnessClassifier(ClassifierMixin, _AdversarialFairness):
         if tags.classifier_tags:
             tags.classifier_tags.poor_score = True
         return tags
+
+
+class _FloatTransformer(TransformerMixin, BaseEstimator):
+    """Transformer that converts input data to numpy arrays of floats."""
+    
+    def __init__(self, transformer=None):
+        self.transformer = transformer
+        
+    def fit(self, X, y=None):
+        X = self._check_input(X, init=True)
+        if self.transformer is not None:
+            self.transformer.fit(X)
+            if hasattr(self.transformer, 'categories_'):
+                self.n_features_out_ = sum(
+                    len(cat) if len(cat) != 2 else 1 for cat in self.transformer.categories_
+                )
+            else:
+                self.n_features_out_ = X.shape[1]
+        else:
+            self.n_features_out_ = X.shape[1]
+        return self
+        
+    def transform(self, X):
+        X = self._check_input(X)
+        if self.transformer is not None:
+            return self.transformer.transform(X).astype(float)
+        else:
+            return X.astype(float)
+            
+    def inverse_transform(self, X):
+        if self.transformer is not None and hasattr(self.transformer, 'inverse_transform'):
+            result = self.transformer.inverse_transform(X)
+        else:
+            result = X
+        return result.reshape(-1) if self.input_dim_ == 1 else result
+        
+    def _check_input(self, X, init=False):
+        X = check_array(
+            X,
+            accept_sparse=False,
+            accept_large_sparse=False,
+            dtype=None if init else float,
+            ensure_2d=False,
+        )
+        if init:
+            self.input_dim_ = X.ndim
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+        return X
+
+
+class _PassThroughTransformer(TransformerMixin, BaseEstimator):
+    """Pass-through transformer that does minimal processing."""
+    
+    def fit(self, X, y=None):
+        X = check_array(X, accept_sparse=False, dtype=None, ensure_2d=False)
+        self.input_dim_ = X.ndim
+        self.n_features_out_ = X.shape[1] if X.ndim > 1 else 1
+        return self
+        
+    def transform(self, X):
+        X = check_array(X, accept_sparse=False, dtype=float, ensure_2d=False)
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+        return X
+        
+    def inverse_transform(self, X):
+        return X.reshape(-1) if self.input_dim_ == 1 else X
 
 
 class AdversarialFairnessRegressor(RegressorMixin, _AdversarialFairness):
