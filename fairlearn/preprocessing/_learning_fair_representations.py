@@ -63,6 +63,13 @@ class LearningFairRepresentations(TransformerMixin, BaseEstimator):
     """
 
     def __init__(self, k=5, Ax=0.01, Ay=1.0, Az=50.0, max_iter=5000, max_fun=5000, random_state=None):
+        if k <= 0:
+            raise ValueError("k must be positive")
+        if Ax < 0 or Ay < 0 or Az < 0:
+            raise ValueError("Loss weights must be non-negative")
+        if max_iter <= 0:
+            raise ValueError("max_iter must be positive")
+            
         self.k = k
         self.Ax = Ax
         self.Ay = Ay
@@ -170,47 +177,63 @@ class LearningFairRepresentations(TransformerMixin, BaseEstimator):
     def _optimize(self, X, y, sensitive_features, rng):
         """Optimize prototypes and weights using gradient descent."""
         learning_rate = 0.01
+        prev_loss = float('inf')
         
         for iteration in range(self.max_iter):
             # Compute current representation
             distances = self._compute_distances(X)
             M = self._softmax(-distances)
             
-            # Compute losses and gradients
+            # Compute losses
             loss_x = self._reconstruction_loss(X, M)
             loss_z = self._fairness_loss(M, sensitive_features)
             
-            grad_prototypes = np.zeros_like(self.prototypes_)
+            # Compute gradients
+            grad_prototypes = self._compute_gradients(X, M, sensitive_features)
             
-            # Reconstruction gradient
-            for i in range(self.k):
-                reconstruction = np.sum(M[:, i:i+1] * self.prototypes_[i], axis=0)
-                residual = X - reconstruction
-                grad_prototypes[i] = -2 * self.Ax * np.sum(M[:, i:i+1] * residual, axis=0)
+            # Update prototypes with clipping to prevent explosion
+            grad_norm = np.linalg.norm(grad_prototypes)
+            if grad_norm > 1.0:
+                grad_prototypes = grad_prototypes / grad_norm
             
-            # Fairness gradient (simplified)
-            unique_groups = np.unique(sensitive_features)
-            if len(unique_groups) > 1:
-                for i in range(self.k):
-                    group_means = []
-                    for group in unique_groups:
-                        mask = sensitive_features == group
-                        if np.sum(mask) > 0:
-                            group_means.append(np.mean(M[mask, i]))
-                    
-                    if len(group_means) > 1:
-                        fairness_grad = self.Az * (group_means[0] - group_means[1])
-                        grad_prototypes[i] += fairness_grad
-            
-            # Update prototypes
             self.prototypes_ -= learning_rate * grad_prototypes
             
             # Early stopping condition
-            if iteration % 100 == 0:
+            if iteration % 50 == 0:
                 total_loss = self.Ax * loss_x + self.Az * loss_z
                 if iteration > 0 and abs(total_loss - prev_loss) < 1e-6:
                     break
                 prev_loss = total_loss
+    
+    def _compute_gradients(self, X, M, sensitive_features):
+        """Compute gradients for prototype updates."""
+        grad_prototypes = np.zeros_like(self.prototypes_)
+        
+        # Reconstruction gradient
+        for i in range(self.k):
+            # Weighted reconstruction error
+            weighted_residual = M[:, i:i+1] * (X - np.sum(M[:, :, np.newaxis] * self.prototypes_[np.newaxis, :, :], axis=1))
+            grad_prototypes[i] = -2 * self.Ax * np.sum(weighted_residual, axis=0)
+        
+        # Fairness gradient
+        unique_groups = np.unique(sensitive_features)
+        if len(unique_groups) > 1:
+            for i in range(self.k):
+                group_means = []
+                group_counts = []
+                for group in unique_groups:
+                    mask = sensitive_features == group
+                    count = np.sum(mask)
+                    if count > 0:
+                        group_means.append(np.mean(M[mask, i]))
+                        group_counts.append(count)
+                
+                if len(group_means) > 1:
+                    # Simplified fairness gradient
+                    fairness_grad = self.Az * (group_means[0] - group_means[1]) / len(X)
+                    grad_prototypes[i] += fairness_grad
+        
+        return grad_prototypes
 
     def _reconstruction_loss(self, X, M):
         """Compute reconstruction loss."""

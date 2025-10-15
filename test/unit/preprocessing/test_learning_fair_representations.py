@@ -218,8 +218,26 @@ class TestLearningFairRepresentations:
     def test_parameter_validation(self):
         """Test parameter validation."""
         # Test negative k
-        with pytest.raises(ValueError):
-            lfr = LearningFairRepresentations(k=-1)
-            X = np.random.randn(10, 3)
-            sensitive_features = np.random.randint(0, 2, size=10)
-            lfr.fit(X, sensitive_features=sensitive_features)
+        with pytest.raises(ValueError, match="k must be positive"):
+            LearningFairRepresentations(k=-1)
+        
+        # Test zero k
+        with pytest.raises(ValueError, match="k must be positive"):
+            LearningFairRepresentations(k=0)
+        
+        # Test negative loss weights
+        with pytest.raises(ValueError, match="Loss weights must be non-negative"):
+            LearningFairRepresentations(Ax=-0.1)
+        
+        with pytest.raises(ValueError, match="Loss weights must be non-negative"):
+            LearningFairRepresentations(Ay=-1.0)
+        
+        with pytest.raises(ValueError, match="Loss weights must be non-negative"):
+            LearningFairRepresentations(Az=-10.0)
+        
+        # Test negative max_iter
+        with pytest.raises(ValueError, match="max_iter must be positive"):
+            LearningFairRepresentations(max_iter=-1)
+        
+        with pytest.raises(ValueError, match="max_iter must be positive"):
+            LearningFairRepresentations(max_iter=0)
